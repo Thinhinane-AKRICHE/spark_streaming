@@ -107,13 +107,13 @@ object Consumer {
     )
 
     // ---- WRITE ----
-    // foreachBatch : a chaque micro-batch on AFFICHE et on ECRIT en CSV dans output/.
+    // foreachBatch : mécanisme qui dit à Spark : « à chaque paquet d’images traité, exécute ce bloc de code 
     //On prend chaque paquet de lignes de result et on l'affiche dans le terminal + on l'écrit en CSV dans output/
     val query = result.writeStream
       .foreachBatch { (batchDf: DataFrame, batchId: Long) =>
-        val t0 = System.currentTimeMillis()                  // <-- NOUVEAU : chrono début
+        val t0 = System.currentTimeMillis()                  // <-- : chrono début  -- Le compteur [metrics] -- 
         batchDf.persist()                 // calcule une seule fois (show + write reutilisent)
-        val nbImages = batchDf.count()                       // <-- NOUVEAU : nb d'images du batch
+        val nbImages = batchDf.count()                       // <-- : nb d'images du batch  -- Le compteur [metrics] -- 
         println(s"=== Batch $batchId ===")
         batchDf.show(false)               // visible dans le terminal
         batchDf.write
@@ -121,11 +121,11 @@ object Consumer {
           .option("header", "true")
           .csv(output)                    // ecrit des fichiers CSV dans output/
         batchDf.unpersist()
-        val dureeMs = System.currentTimeMillis() - t0        // <-- NOUVEAU : durée du batch
-        println(s"[metrics] batch=$batchId images=$nbImages duree_ms=$dureeMs")  // <-- NOUVEAU
+        val dureeMs = System.currentTimeMillis() - t0        // <-- : durée du batch  -- Le compteur [metrics] -- 
+        println(s"[metrics] batch=$batchId images=$nbImages duree_ms=$dureeMs")  // <--  -- Le compteur [metrics] -- 
         ()
       }
-      .option("checkpointLocation", checkpoint)
+      .option("checkpointLocation", checkpoint)  // un dossier où Spark note ce qu’il a déjà traité, pour ne pas refaire deux fois le même travail s’il redémarre
       .start()
 
     query.awaitTermination()
