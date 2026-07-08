@@ -1,13 +1,15 @@
 package com.weather.consumer
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{col, regexp_extract, udf, size, current_timestamp}
+import org.apache.spark.sql.functions.{col, current_timestamp, regexp_extract, size, udf}
+import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.types._
 
 import java.io.ByteArrayInputStream
 import java.awt.Image
 import java.awt.image.BufferedImage
 import javax.imageio.ImageIO
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * MICRO-SERVICE 2 - CONSUMER (Scala + Spark Structured Streaming)
@@ -20,10 +22,10 @@ import javax.imageio.ImageIO
  */
 object Consumer {
 
-  val IMG_SIZE = 224 // 224x224 = standard ResNet50 (a aligner avec le modele en phase 2)
+  private val IMG_SIZE = 224 // 224x224 = standard ResNet50 (a aligner avec le modele en phase 2)
 
   /** Decode + redimensionne + normalise une image. Renvoie IMG_SIZE*IMG_SIZE*3 floats. */
-  def preprocess(bytes: Array[Byte]): Array[Float] = {
+  private def preprocess(bytes: Array[Byte]): Array[Float] = {
     if (bytes == null) return Array.empty[Float]
     try {
       val src = ImageIO.read(new ByteArrayInputStream(bytes))   // 1) décoder
@@ -64,6 +66,7 @@ object Consumer {
       .getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     spark.sparkContext.hadoopConfiguration.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem")  // ne pas créer les fichiers .crc
+    spark.conf.set("spark.sql.streaming.stopGracefullyOnShutdown", "true")
 
     val schema = StructType(Seq(                                //Déclarer le schéma
       StructField("path",             StringType,    nullable = false),
@@ -109,11 +112,39 @@ object Consumer {
     // ---- WRITE ----
     // foreachBatch : a chaque micro-batch on AFFICHE et on ECRIT en CSV dans output/.
     //On prend chaque paquet de lignes de result et on l'affiche dans le terminal + on l'écrit en CSV dans output/
-    val query = result.writeStream
+    val startTimeMs = System.currentTimeMillis()
+    val totalImages = new AtomicLong(0L)
+    @volatile var reportPrinted = false
+    @volatile var query: StreamingQuery = null
+
+    def printFinalReport(): Unit = this.synchronized {
+      if (!reportPrinted) {
+        reportPrinted = true
+        val durationSec = (System.currentTimeMillis() - startTimeMs) / 1000.0
+        val total = totalImages.get()
+        val throughput = if (durationSec > 0) total / durationSec else 0.0
+        val lines = Seq(
+          "=== RAPPORT FINAL CONSUMER ===",
+          s"Images traitées : $total",
+          f"Durée totale    : $durationSec%.2f s",
+          f"Débit moyen     : $throughput%.2f images/s"
+        )
+
+        lines.foreach(println)
+        Console.out.flush()
+      }
+    }
+
+    sys.addShutdownHook {
+      printFinalReport()
+    }
+
+    query = result.writeStream
       .foreachBatch { (batchDf: DataFrame, batchId: Long) =>
         val t0 = System.currentTimeMillis()                  // <-- NOUVEAU : chrono début
         batchDf.persist()                 // calcule une seule fois (show + write reutilisent)
         val nbImages = batchDf.count()                       // <-- NOUVEAU : nb d'images du batch
+        totalImages.addAndGet(nbImages)
         println(s"=== Batch $batchId ===")
         batchDf.show(false)               // visible dans le terminal
         batchDf.write
@@ -128,6 +159,13 @@ object Consumer {
       .option("checkpointLocation", checkpoint)
       .start()
 
-    query.awaitTermination()
+    try {
+      query.awaitTermination()
+    } catch {
+      case _: InterruptedException =>
+        ()
+    } finally {
+      printFinalReport()
+    }
   }
 }
