@@ -112,7 +112,8 @@ object Consumer {
     // ---- WRITE ----
     // foreachBatch : a chaque micro-batch on AFFICHE et on ECRIT en CSV dans output/.
     //On prend chaque paquet de lignes de result et on l'affiche dans le terminal + on l'écrit en CSV dans output/
-    val startTimeMs = System.currentTimeMillis()
+    @volatile var firstImageTimeMs = -1L
+    @volatile var lastImageTimeMs = -1L
     val totalImages = new AtomicLong(0L)
     @volatile var reportPrinted = false
     @volatile var query: StreamingQuery = null
@@ -120,8 +121,11 @@ object Consumer {
     def printFinalReport(): Unit = this.synchronized {
       if (!reportPrinted) {
         reportPrinted = true
-        val durationSec = (System.currentTimeMillis() - startTimeMs) / 1000.0
         val total = totalImages.get()
+        val startMs = firstImageTimeMs
+        val endMs = lastImageTimeMs
+        val durationMs = if (startMs >= 0 && endMs >= startMs) endMs - startMs else 0L
+        val durationSec = durationMs / 1000.0
         val throughput = if (durationSec > 0) total / durationSec else 0.0
         val lines = Seq(
           "=== RAPPORT FINAL CONSUMER ===",
@@ -141,9 +145,15 @@ object Consumer {
 
     query = result.writeStream
       .foreachBatch { (batchDf: DataFrame, batchId: Long) =>
-        val t0 = System.currentTimeMillis()                  // <-- NOUVEAU : chrono début
-        batchDf.persist()                 // calcule une seule fois (show + write reutilisent)
-        val nbImages = batchDf.count()                       // <-- NOUVEAU : nb d'images du batch
+        val t0 = System.currentTimeMillis()
+        batchDf.persist()
+        val nbImages = batchDf.count()
+        if (nbImages > 0) {
+          if (firstImageTimeMs < 0) {
+            firstImageTimeMs = System.currentTimeMillis()
+          }
+          lastImageTimeMs = System.currentTimeMillis()
+        }
         totalImages.addAndGet(nbImages)
         println(s"=== Batch $batchId ===")
         batchDf.show(false)               // visible dans le terminal
