@@ -1,0 +1,24 @@
+# === sbt / Scala (fichiers générés à la compilation) ===
+target/
+project/target/
+project/project/
+.scala-build/
+
+# === Metals / Bloop (l'environnement VS Code Scala) ===
+.metals/
+.bloop/
+.bsp/
+
+# === VS Code ===
+.vscode/
+
+# === Fichiers système Windows ===
+Thumbs.db
+Desktop.ini
+
+# === Le dataset (trop lourd pour Git : 6862 images) ===
+dataset/
+
+# === Les dossiers de travail du streaming (générés automatiquement) ===
+dest/
+output/
