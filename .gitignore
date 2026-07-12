@@ -22,3 +22,9 @@ dataset/
 # === Les dossiers de travail du streaming (générés automatiquement) ===
 dest/
 output/
+
+# === ML Service (Python) ===
+ml_service/venv/
+ml_service/venv_onnx/
+ml_service/data/
+*.keras
