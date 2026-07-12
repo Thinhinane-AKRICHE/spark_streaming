@@ -6,7 +6,8 @@ lazy val root = (project in file("."))
     name := "weather-streaming",
     libraryDependencies ++= Seq(
       "org.apache.spark" %% "spark-core" % "3.5.1",
-      "org.apache.spark" %% "spark-sql"  % "3.5.1"
+      "org.apache.spark" %% "spark-sql"  % "3.5.1",
+      "com.microsoft.onnxruntime" % "onnxruntime" % "1.17.1"
     ),
     fork := true
   )
