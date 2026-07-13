@@ -29,3 +29,7 @@ ml_service/venv/
 ml_service/venv_onnx/
 ml_service/data/
 *.keras
+
+ml_service/venv_streamlit/
+
+~$*
