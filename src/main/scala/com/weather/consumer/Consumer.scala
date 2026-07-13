@@ -1,7 +1,7 @@
 package com.weather.consumer
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{col, regexp_extract, udf, current_timestamp}
+import org.apache.spark.sql.functions.{col, regexp_extract, udf, current_timestamp, regexp_replace}
 import org.apache.spark.sql.types._
 
 import java.io.ByteArrayInputStream
@@ -15,10 +15,6 @@ import ai.onnxruntime._
  * ============================================================================
  *  LE MOTEUR DE PREDICTION (charge le modele .onnx et l'utilise)
  * ============================================================================
- *  - charge le modele UNE SEULE FOIS (lazy val) au premier appel
- *  - preprocessForModel : prepare l'image comme le modele l'attend (pixels 0-255 !)
- *  - predict : donne la meteo predite pour une image
- * ============================================================================
  */
 object OnnxModel {
 
@@ -26,7 +22,6 @@ object OnnxModel {
   private val MODEL_PATH   = "C:/Users/Sirine/Documents/weather-streaming/model/weather_model.onnx"
   private val CLASSES_PATH = "C:/Users/Sirine/Documents/weather-streaming/model/class_names.json"
 
-  // La liste des 11 categories, dans le MEME ordre que le modele
   lazy val classNames: Array[String] = {
     val src = scala.io.Source.fromFile(CLASSES_PATH)
     val txt = try src.mkString finally src.close()
@@ -36,7 +31,6 @@ object OnnxModel {
       .filter(_.nonEmpty)
   }
 
-  // Le modele est charge une seule fois (partage pour toutes les images)
   lazy val env: OrtEnvironment = OrtEnvironment.getEnvironment()
   lazy val session: OrtSession = env.createSession(MODEL_PATH, new OrtSession.SessionOptions())
 
@@ -84,7 +78,6 @@ object OnnxModel {
       val outputName = session.getOutputNames.iterator().next()
       val probs = result.get(outputName).get().getValue.asInstanceOf[Array[Array[Float]]](0)
 
-      // on cherche la categorie avec la plus grande probabilite (argmax)
       var best = 0; var bestV = probs(0); var k = 1
       while (k < probs.length) { if (probs(k) > bestV) { bestV = probs(k); best = k }; k += 1 }
       classNames(best)
@@ -98,7 +91,7 @@ object OnnxModel {
 
 /**
  * MICRO-SERVICE 2 - CONSUMER (Scala + Spark Structured Streaming)
- *   READ -> PARSE -> TRANSFORM -> PREDICT -> WRITE
+ *   READ -> PARSE -> TRANSFORM -> PREDICT -> WRITE (+ precision + chemin image)
  */
 object Consumer {
 
@@ -132,31 +125,36 @@ object Consumer {
     val parsed = images.select(
       regexp_extract(col("path"), "(img_\\d+)__", 1).as("id"),
       regexp_extract(col("path"), "__([a-zA-Z]+)\\.jpg$", 1).as("label"),
+      col("path"),
       col("content")
     )
 
-    // ---- TRANSFORM + PREDICT (dans une seule UDF) ----
-    // pour chaque image : on la prepare (0-255) PUIS on appelle le modele
+    // ---- TRANSFORM + PREDICT ----
     val predictUdf = udf { (b: Array[Byte]) =>
       val pixels = OnnxModel.preprocessForModel(b)   // TRANSFORM
       OnnxModel.predict(pixels)                      // PREDICT
     }
     val predicted = parsed.withColumn("meteo_predite", predictUdf(col("content")))
 
-    // On garde : l'id, la VRAIE meteo (nom de fichier), la meteo PREDITE, l'heure
+    // On garde : id, vraie meteo, meteo predite, CHEMIN de l'image (pour Streamlit), heure
     val result = predicted.select(
       col("id"),
       col("label").as("vraie_meteo"),
       col("meteo_predite"),
+      regexp_replace(col("path"), "^file:/+", "").as("chemin_image"),
       current_timestamp().as("processed_at")
     )
 
-    // ---- WRITE ----
+    // ---- WRITE (+ precision en direct) ----
     val query = result.writeStream
       .foreachBatch { (batchDf: DataFrame, batchId: Long) =>
         val t0 = System.currentTimeMillis()
         batchDf.persist()
         val nbImages = batchDf.count()
+
+        val nbCorrect = batchDf.filter(col("vraie_meteo") === col("meteo_predite")).count()
+        val precision = if (nbImages > 0) (nbCorrect.toDouble / nbImages * 100) else 0.0
+
         println(s"=== Batch $batchId ===")
         batchDf.show(10, false)
         batchDf.write
@@ -165,7 +163,7 @@ object Consumer {
           .csv(output)
         batchDf.unpersist()
         val dureeMs = System.currentTimeMillis() - t0
-        println(s"[metrics] batch=$batchId images=$nbImages duree_ms=$dureeMs")
+        println(f"[metrics] batch=$batchId images=$nbImages duree_ms=$dureeMs correct=$nbCorrect precision=$precision%.1f%%")
         ()
       }
       .option("checkpointLocation", checkpoint)
