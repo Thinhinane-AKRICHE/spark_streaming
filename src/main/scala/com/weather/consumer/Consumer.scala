@@ -1,7 +1,7 @@
 package com.weather.consumer
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{col, regexp_extract, udf, current_timestamp, regexp_replace}
+import org.apache.spark.sql.functions.{col, regexp_extract, udf, current_timestamp, regexp_replace, round, avg}
 import org.apache.spark.sql.types._
 
 import java.io.ByteArrayInputStream
@@ -91,9 +91,13 @@ object OnnxModel {
 
 /**
  * MICRO-SERVICE 2 - CONSUMER (Scala + Spark Structured Streaming)
- *   READ -> PARSE -> TRANSFORM -> PREDICT -> WRITE (+ precision + chemin image)
+ *   READ -> PARSE -> TRANSFORM -> PREDICT -> WRITE
+ *   + precision, chemin image, TEMPS DE BOUT EN BOUT, metriques par batch
  */
 object Consumer {
+
+  // fichier ou on enregistre les metriques de chaque batch (pour Streamlit)
+  val METRICS_PATH = "C:/Users/Sirine/Documents/weather-streaming/metrics/metrics.csv"
 
   def main(args: Array[String]): Unit = {
     val dest       = if (args.length > 0) args(0) else "C:/Users/Sirine/Documents/weather-streaming/dest"
@@ -122,10 +126,12 @@ object Consumer {
       .load(dest)
 
     // ---- PARSE ----
+    // on garde modificationTime = l'heure d'ARRIVEE de l'image dans dest/
     val parsed = images.select(
       regexp_extract(col("path"), "(img_\\d+)__", 1).as("id"),
       regexp_extract(col("path"), "__([a-zA-Z]+)\\.jpg$", 1).as("label"),
       col("path"),
+      col("modificationTime"),
       col("content")
     )
 
@@ -136,16 +142,24 @@ object Consumer {
     }
     val predicted = parsed.withColumn("meteo_predite", predictUdf(col("content")))
 
-    // On garde : id, vraie meteo, meteo predite, CHEMIN de l'image (pour Streamlit), heure
-    val result = predicted.select(
-      col("id"),
-      col("label").as("vraie_meteo"),
-      col("meteo_predite"),
-      regexp_replace(col("path"), "^file:/+", "").as("chemin_image"),
-      current_timestamp().as("processed_at")
-    )
+    // ---- RESULTAT (+ temps de bout en bout) ----
+    val result = predicted
+      .withColumn("processed_at", current_timestamp())
+      .select(
+        col("id"),
+        col("label").as("vraie_meteo"),
+        col("meteo_predite"),
+        regexp_replace(col("path"), "^file:/+", "").as("chemin_image"),
+        col("modificationTime").as("arrivee_at"),
+        col("processed_at"),
+        // TEMPS TOTAL de traversee du pipeline (arrivee -> resultat), en secondes
+        round(
+          col("processed_at").cast("double") - col("modificationTime").cast("double"),
+          3
+        ).as("temps_total_s")
+      )
 
-    // ---- WRITE (+ precision en direct) ----
+    // ---- WRITE (+ metriques) ----
     val query = result.writeStream
       .foreachBatch { (batchDf: DataFrame, batchId: Long) =>
         val t0 = System.currentTimeMillis()
@@ -155,15 +169,37 @@ object Consumer {
         val nbCorrect = batchDf.filter(col("vraie_meteo") === col("meteo_predite")).count()
         val precision = if (nbImages > 0) (nbCorrect.toDouble / nbImages * 100) else 0.0
 
+        // temps de bout en bout moyen du batch
+        val tempsMoyen =
+          if (nbImages > 0) batchDf.agg(avg("temps_total_s")).first().getDouble(0)
+          else 0.0
+
         println(s"=== Batch $batchId ===")
-        batchDf.show(10, false)
+        // affichage compact dans le terminal (le CSV garde toutes les colonnes)
+        batchDf.select("id", "vraie_meteo", "meteo_predite", "temps_total_s").show(10, false)
+
         batchDf.write
           .mode("append")
           .option("header", "true")
           .csv(output)
         batchDf.unpersist()
+
         val dureeMs = System.currentTimeMillis() - t0
-        println(f"[metrics] batch=$batchId images=$nbImages duree_ms=$dureeMs correct=$nbCorrect precision=$precision%.1f%%")
+        println(f"[metrics] batch=$batchId images=$nbImages duree_ms=$dureeMs correct=$nbCorrect precision=$precision%.1f%% temps_bout_en_bout_moyen=$tempsMoyen%.2f s")
+
+        // --- enregistrer les metriques du batch dans un CSV (pour Streamlit) ---
+        try {
+          val metricsFile = new java.io.File(METRICS_PATH)
+          metricsFile.getParentFile.mkdirs()          // cree le dossier metrics/ si besoin
+          val existe = metricsFile.exists()
+          val fw = new java.io.FileWriter(metricsFile, true)   // true = ajouter a la fin
+          if (!existe) {
+            fw.write("batch_id,nb_images,duree_ms,nb_correct,precision,temps_moyen_s\n")
+          }
+          fw.write(f"$batchId,$nbImages,$dureeMs,$nbCorrect,$precision%.2f,$tempsMoyen%.3f\n")
+          fw.close()
+        } catch { case _: Throwable => () }
+
         ()
       }
       .option("checkpointLocation", checkpoint)
