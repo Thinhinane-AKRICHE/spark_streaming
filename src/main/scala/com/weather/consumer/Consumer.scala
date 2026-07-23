@@ -196,7 +196,10 @@ object Consumer {
           if (!existe) {
             fw.write("batch_id,nb_images,duree_ms,nb_correct,precision,temps_moyen_s\n")
           }
-          fw.write(f"$batchId,$nbImages,$dureeMs,$nbCorrect,$precision%.2f,$tempsMoyen%.3f\n")
+          // on force le point comme separateur decimal (sinon la virgule casse le CSV)
+          val precTxt  = f"$precision%.2f".replace(',', '.')
+          val tempsTxt = f"$tempsMoyen%.3f".replace(',', '.')
+          fw.write(s"$batchId,$nbImages,$dureeMs,$nbCorrect,$precTxt,$tempsTxt\n")
           fw.close()
         } catch { case _: Throwable => () }
 
