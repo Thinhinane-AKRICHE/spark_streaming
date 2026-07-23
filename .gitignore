@@ -23,6 +23,7 @@ dataset/
 # === Les dossiers de travail du streaming (générés automatiquement) ===
 dest/
 output/
+metrics/
 
 # === ML Service (Python) ===
 ml_service/venv/
